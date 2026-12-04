@@ -5,75 +5,26 @@ import { readFile } from "node:fs/promises";
 import { cache, core } from "#vendor";
 
 // src/daemon.ts
-import { rm, stat } from "node:fs/promises";
+import { rename, rm as rm2, stat } from "node:fs/promises";
 import { exec } from "#vendor";
-var UNIT = "pkgproxy.service";
-var CACHE_DIR = "/var/cache/pkgproxy";
-var ARCHIVE_DIR = "/var/cache/pkgproxy-archive";
-var ARCHIVE = `${ARCHIVE_DIR}/cache.tar`;
-var RUNTIME_DIR = "/run/pkgproxy";
-var SOCKETS = [`${RUNTIME_DIR}/stats.sock`, `${RUNTIME_DIR}/admin.sock`];
-async function sudo(args, options = {}) {
-  return exec.exec("sudo", args, options);
-}
-async function dumpStatus() {
-  await sudo(["systemctl", "status", UNIT, "--no-pager"], { ignoreReturnCode: true });
-  await sudo(["journalctl", "-u", UNIT, "--no-pager", "-n", "100"], { ignoreReturnCode: true });
-}
-async function stats() {
-  const out = await exec.getExecOutput("pkgproxyctl", ["stats"], { ignoreReturnCode: true, silent: true });
-  return out.exitCode === 0 ? out.stdout.trim() : "";
-}
-function runnerOwner() {
-  const uid = process.getuid?.();
-  const gid = process.getgid?.();
-  if (uid === void 0 || gid === void 0) {
-    throw new Error("cannot tell the runner user's uid and gid");
-  }
-  return `${uid}:${gid}`;
-}
-async function releaseDirs() {
-  await sudo(["mkdir", "-p", CACHE_DIR, ARCHIVE_DIR]);
-  await sudo(["chown", "-R", runnerOwner(), CACHE_DIR, ARCHIVE_DIR]);
-}
-async function stopAndReleaseCache() {
-  await sudo(["systemctl", "stop", UNIT], { ignoreReturnCode: true });
-  await releaseDirs();
-  try {
-    return (await stat(ARCHIVE)).isFile();
-  } catch {
-    await dumpStatus();
-    return false;
-  }
-}
 
 // src/manifest.ts
-import { readdir, lstat } from "node:fs/promises";
-import { join, relative } from "node:path";
-var IGNORED = /* @__PURE__ */ new Set(["stats.json"]);
-async function snapshot(dir) {
-  const out = {};
-  let entries;
-  try {
-    entries = await readdir(dir, { recursive: true });
-  } catch (err) {
-    if (err.code === "ENOENT") {
-      return out;
-    }
-    throw err;
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+function parseList(output) {
+  return output.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line));
+}
+function manifest(entries) {
+  return Object.fromEntries(entries.filter((e) => e.immutable).map((e) => [e.path, e.size]));
+}
+async function prune(dir, entries) {
+  const mutable = entries.filter((e) => !e.immutable);
+  for (const e of mutable) {
+    const path = join(dir, e.path);
+    await rm(path, { force: true });
+    await rm(`${path}.meta.json`, { force: true });
   }
-  for (const entry of entries) {
-    const path = join(dir, entry);
-    const st = await lstat(path);
-    if (!st.isFile()) {
-      continue;
-    }
-    const rel = relative(dir, path);
-    if (!IGNORED.has(rel)) {
-      out[rel] = st.size;
-    }
-  }
-  return out;
+  return mutable.length;
 }
 function diff(before, after) {
   let added = 0;
@@ -102,6 +53,49 @@ function changed(d) {
   return d.added + d.removed + d.resized > 0;
 }
 
+// src/daemon.ts
+var UNIT = "pkgproxy.service";
+var CACHE_DIR = "/var/cache/pkgproxy";
+var ARCHIVE_DIR = "/var/cache/pkgproxy-archive";
+var ARCHIVE = `${ARCHIVE_DIR}/cache.tar`;
+var TAR_XATTRS = ["--xattrs", "--xattrs-include=user.*"];
+var RUNTIME_DIR = "/run/pkgproxy";
+var SOCKETS = [`${RUNTIME_DIR}/stats.sock`, `${RUNTIME_DIR}/admin.sock`];
+async function sudo(args, options = {}) {
+  return exec.exec("sudo", args, options);
+}
+async function stats() {
+  const out = await exec.getExecOutput("pkgproxyctl", ["stats"], { ignoreReturnCode: true, silent: true });
+  return out.exitCode === 0 ? out.stdout.trim() : "";
+}
+function runnerOwner() {
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid === void 0 || gid === void 0) {
+    throw new Error("cannot tell the runner user's uid and gid");
+  }
+  return `${uid}:${gid}`;
+}
+async function releaseDirs() {
+  await sudo(["mkdir", "-p", CACHE_DIR, ARCHIVE_DIR]);
+  await sudo(["chown", "-R", runnerOwner(), CACHE_DIR, ARCHIVE_DIR]);
+}
+async function stopAndReleaseCache() {
+  await sudo(["systemctl", "stop", UNIT], { ignoreReturnCode: true });
+  await releaseDirs();
+}
+async function listCache() {
+  const out = await exec.getExecOutput("pkgproxyctl", ["cache", "list", "-cache-dir", CACHE_DIR], {
+    env: { ...process.env, OUTPUT_FORMAT: "json" },
+    silent: true
+  });
+  return parseList(out.stdout);
+}
+async function createArchive() {
+  await exec.exec("tar", [...TAR_XATTRS, "-cf", `${ARCHIVE}.tmp`, "-C", CACHE_DIR, "."]);
+  await rename(`${ARCHIVE}.tmp`, ARCHIVE);
+}
+
 // src/state.ts
 var State = {
   /** The key the post step saves the package cache under. */
@@ -128,22 +122,22 @@ async function run() {
   }
   const restoredKey = core.getState(State.restoredKey);
   const statsText = await stats();
-  const archived = await stopAndReleaseCache();
+  await stopAndReleaseCache();
   const before = JSON.parse(await readFile(core.getState(State.manifestPath), "utf8"));
-  const d = diff(before, await snapshot(CACHE_DIR));
+  const entries = await listCache();
+  const d = diff(before, manifest(entries));
+  const pruned = await prune(CACHE_DIR, entries);
   core.info(
-    `Package cache: ${d.files} files, ${mib(d.bytes)}; ${d.added} added, ${d.removed} removed, ${d.resized} changed size since restore.`
+    `Package cache: ${d.files} immutable files, ${mib(d.bytes)}; ${d.added} added, ${d.removed} removed, ${d.resized} changed size since restore. Deleted ${pruned} mutable files.`
   );
   let outcome;
   if (core.getState(State.saveAllowed) !== "true") {
     outcome = `not saved: ${core.getState(State.saveReason)}`;
   } else if (!changed(d)) {
     outcome = "not saved: unchanged since restore";
-  } else if (!archived) {
-    outcome = "not saved: pkgproxy's unit did not archive the cache when it stopped (see its status above)";
-    core.warning(`Package cache ${outcome}`);
   } else {
     try {
+      await createArchive();
       const id = await cache.saveCache([ARCHIVE_DIR], saveKey);
       outcome = id === -1 ? "not saved: actions/cache could not save it (see above)" : `saved as ${saveKey}`;
     } catch (err) {
@@ -158,7 +152,8 @@ async function run() {
       { data: "", header: true }
     ],
     ["Restored from", restoredKey || "nothing (cold start)"],
-    ["Files", `${d.files} (${mib(d.bytes)})`],
+    ["Immutable files", `${d.files} (${mib(d.bytes)})`],
+    ["Mutable files deleted", `${pruned}`],
     ["Since restore", `${d.added} added, ${d.removed} removed, ${d.resized} changed size`],
     ["Saved", outcome]
   ]);
