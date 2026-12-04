@@ -1,45 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Zygmunt Krynicki
 
-// Whether the package cache changed during the job: the post step saves it
-// only then, since a save uploads the whole cache.
+// What of the cache is kept, and whether it changed during the job: only
+// the immutable objects (packages, snaps, images, module zips) are worth
+// carrying to another job. The rest (indices, snap details, tags) is
+// deleted before the cache is archived, and does not make the post step
+// save it: a save uploads the whole cache.
 
-import { readdir, lstat } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
 
-/** Relative path to size in bytes, for every regular file in the cache. */
+/** One object, as `pkgproxyctl cache list` reports it in JSON. */
+export interface Entry {
+  /** The object's file, relative to the cache dir. */
+  path: string;
+  size: number;
+  immutable: boolean;
+}
+
+/** Relative path to size in bytes, for every immutable object. */
 export type Manifest = Record<string, number>;
 
-/**
- * Files pkgproxy rewrites on every run without new content, which would
- * otherwise make every run look like a change. Relative to the cache dir.
- */
-export const IGNORED: ReadonlySet<string> = new Set(["stats.json"]);
+/** Parses the output of `pkgproxyctl cache list`: a JSON object a line. */
+export function parseList(output: string): Entry[] {
+  return output
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line) as Entry);
+}
 
-/** Lists the cache's files with their sizes. A missing dir is empty. */
-export async function snapshot(dir: string): Promise<Manifest> {
-  const out: Manifest = {};
-  let entries: string[];
-  try {
-    entries = await readdir(dir, { recursive: true });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return out;
-    }
-    throw err;
+export function manifest(entries: Entry[]): Manifest {
+  return Object.fromEntries(entries.filter((e) => e.immutable).map((e) => [e.path, e.size]));
+}
+
+/**
+ * Deletes the mutable objects of the cache in dir, each with the
+ * .meta.json file pkgproxy keeps beside it, and returns how many.
+ */
+export async function prune(dir: string, entries: Entry[]): Promise<number> {
+  const mutable = entries.filter((e) => !e.immutable);
+  for (const e of mutable) {
+    const path = join(dir, e.path);
+    await rm(path, { force: true });
+    await rm(`${path}.meta.json`, { force: true });
   }
-  for (const entry of entries) {
-    const path = join(dir, entry);
-    const st = await lstat(path);
-    if (!st.isFile()) {
-      continue;
-    }
-    const rel = relative(dir, path);
-    if (!IGNORED.has(rel)) {
-      out[rel] = st.size;
-    }
-  }
-  return out;
+  return mutable.length;
 }
 
 export interface ManifestDiff {

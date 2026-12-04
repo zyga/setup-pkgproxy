@@ -3,57 +3,24 @@ import { createRequire as __createRequire } from 'node:module'; const require = 
 // src/main.ts
 import { randomBytes } from "node:crypto";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
-import { join as join3 } from "node:path";
+import { join as join2 } from "node:path";
 import { cache, core as core2, exec as exec2 } from "#vendor";
 
 // src/daemon.ts
-import { rm, stat } from "node:fs/promises";
+import { rename, rm, stat } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { exec } from "#vendor";
 
 // pkgproxy.service
-var pkgproxy_default = `# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Zygmunt Krynicki
-#
-# pkgproxy caching proxy daemon. Installed to /etc/systemd/system/ by the
-# setup-pkgproxy action. RuntimeDirectory=/CacheDirectory= make systemd create
-# /run/pkgproxy and /var/cache/pkgproxy (recursively chowning the latter to root
-# at start, since the unit runs as root), so no manual mkdir/chown is needed.
-[Unit]
-Description=pkgproxy caching proxy (apt, snap, go modules, LXD images)
-Documentation=https://gitlab.com/zygoon/pkgproxy
-After=network-online.target
-Wants=network-online.target
+var pkgproxy_default = "# SPDX-License-Identifier: Apache-2.0\n# SPDX-FileCopyrightText: Zygmunt Krynicki\n#\n# pkgproxy caching proxy daemon. Installed to /etc/systemd/system/ by the\n# setup-pkgproxy action. RuntimeDirectory=/CacheDirectory= make systemd create\n# /run/pkgproxy and /var/cache/pkgproxy (recursively chowning the latter to root\n# at start, since the unit runs as root), so no manual mkdir/chown is needed.\n[Unit]\nDescription=pkgproxy caching proxy (apt, snap, go modules, LXD images)\nDocumentation=https://gitlab.com/zygoon/pkgproxy\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nRestart=no\nRuntimeDirectory=pkgproxy\nCacheDirectory=pkgproxy\n# $RUNTIME_DIRECTORY/$CACHE_DIRECTORY are set by systemd from the directives\n# above, so the paths stay in one place (the directives), not repeated here.\n# @ADDR@ is substituted by the action's main step (src/daemon.ts) with the listen\n# address.\nExecStart=/usr/local/bin/pkgproxy \\\n    -addr @ADDR@ \\\n    -cache-dir ${CACHE_DIRECTORY} \\\n    -stats-socket-path ${RUNTIME_DIRECTORY}/stats.sock \\\n    -admin-socket-path ${RUNTIME_DIRECTORY}/admin.sock\n\n[Install]\nWantedBy=multi-user.target\n";
 
-[Service]
-Type=simple
-Restart=no
-RuntimeDirectory=pkgproxy
-CacheDirectory=pkgproxy
-# $RUNTIME_DIRECTORY/$CACHE_DIRECTORY are set by systemd from the directives
-# above, so the paths stay in one place (the directives), not repeated here.
-# @ADDR@ is substituted by the action's main step (src/daemon.ts) with the listen
-# address.
-ExecStart=/usr/local/bin/pkgproxy \\
-    -addr @ADDR@ \\
-    -cache-dir \${CACHE_DIRECTORY} \\
-    -stats-socket-path \${RUNTIME_DIRECTORY}/stats.sock \\
-    -admin-socket-path \${RUNTIME_DIRECTORY}/admin.sock
-# Once pkgproxy has stopped, archive its cache for actions/cache to save.
-# pkgproxy 0.12 keeps each cached file's metadata in an extended attribute
-# (user.pkgproxy.meta), and actions/cache's own tar drops extended
-# attributes, so the action restores and saves this archive rather than the
-# cache directory. Written under a temporary name and renamed, so a stop cut
-# short leaves no half-written archive to save. Not in CacheDirectory=, whose
-# list would turn $CACHE_DIRECTORY into a colon-separated one.
-ExecStopPost=/bin/sh -c 'mkdir -p /var/cache/pkgproxy-archive && tar --xattrs --xattrs-include="user.*" -cf /var/cache/pkgproxy-archive/cache.tar.tmp -C "$CACHE_DIRECTORY" . && mv /var/cache/pkgproxy-archive/cache.tar.tmp /var/cache/pkgproxy-archive/cache.tar'
-# The archive of a large cache (a snap build's is several hundred MB) can
-# take longer than the default 90 seconds.
-TimeoutStopSec=15min
-
-[Install]
-WantedBy=multi-user.target
-`;
+// src/manifest.ts
+function parseList(output) {
+  return output.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line));
+}
+function manifest(entries) {
+  return Object.fromEntries(entries.filter((e) => e.immutable).map((e) => [e.path, e.size]));
+}
 
 // src/daemon.ts
 var UNIT = "pkgproxy.service";
@@ -124,6 +91,13 @@ async function releaseDirs() {
 async function extractArchive() {
   await exec.exec("tar", [...TAR_XATTRS, "-xf", ARCHIVE, "-C", CACHE_DIR]);
   await rm(ARCHIVE, { force: true });
+}
+async function listCache() {
+  const out = await exec.getExecOutput("pkgproxyctl", ["cache", "list", "-cache-dir", CACHE_DIR], {
+    env: { ...process.env, OUTPUT_FORMAT: "json" },
+    silent: true
+  });
+  return parseList(out.stdout);
 }
 
 // src/go.ts
@@ -197,35 +171,6 @@ function sanitize(s) {
   return s.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 64) || "job";
 }
 
-// src/manifest.ts
-import { readdir, lstat } from "node:fs/promises";
-import { join as join2, relative } from "node:path";
-var IGNORED = /* @__PURE__ */ new Set(["stats.json"]);
-async function snapshot(dir) {
-  const out = {};
-  let entries;
-  try {
-    entries = await readdir(dir, { recursive: true });
-  } catch (err) {
-    if (err.code === "ENOENT") {
-      return out;
-    }
-    throw err;
-  }
-  for (const entry of entries) {
-    const path = join2(dir, entry);
-    const st = await lstat(path);
-    if (!st.isFile()) {
-      continue;
-    }
-    const rel = relative(dir, path);
-    if (!IGNORED.has(rel)) {
-      out[rel] = st.size;
-    }
-  }
-  return out;
-}
-
 // src/policy.ts
 var POLICIES = ["default-branch", "always", "never"];
 function parsePolicy(value) {
@@ -286,8 +231,8 @@ async function exists(path) {
   }
 }
 async function pkgproxyBinary(version, goVersion, prefix, arch) {
-  const binDir = join3(env("RUNNER_TEMP"), "setup-pkgproxy", "bin");
-  const binary = join3(binDir, "pkgproxy");
+  const binDir = join2(env("RUNNER_TEMP"), "setup-pkgproxy", "bin");
+  const binary = join2(binDir, "pkgproxy");
   const key = binaryCacheKey(prefix, version, goVersion, arch);
   const hit = await cache.restoreCache([binDir], key);
   if (hit && await exists(binary)) {
@@ -296,7 +241,7 @@ async function pkgproxyBinary(version, goVersion, prefix, arch) {
   }
   const goBin = await ensureGo(goVersion);
   await mkdir(binDir, { recursive: true });
-  await exec2.exec(join3(goBin, "go"), ["install", `gitlab.com/zygoon/pkgproxy/cmd/pkgproxy@${version}`], {
+  await exec2.exec(join2(goBin, "go"), ["install", `gitlab.com/zygoon/pkgproxy/cmd/pkgproxy@${version}`], {
     env: {
       ...process.env,
       GOBIN: binDir,
@@ -354,10 +299,17 @@ async function run() {
     } else {
       core2.info(`No package cache under ${keys.restorePrefix} yet`);
     }
-    const manifest = await snapshot(CACHE_DIR);
-    const manifestPath = join3(env("RUNNER_TEMP"), `setup-pkgproxy-manifest-${keys.save}.json`);
-    await writeFile(manifestPath, JSON.stringify(manifest));
-    core2.info(`${Object.keys(manifest).length} files in the package cache`);
+    let before;
+    try {
+      before = manifest(await listCache());
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      core2.warning(`The package cache will not be saved: pkgproxy ${version} cannot list it (0.12.4 or later can): ${why}`);
+      return { key, allowed: false };
+    }
+    const manifestPath = join2(env("RUNNER_TEMP"), `setup-pkgproxy-manifest-${keys.save}.json`);
+    await writeFile(manifestPath, JSON.stringify(before));
+    core2.info(`${Object.keys(before).length} immutable files in the package cache`);
     const decision = saveDecision(policy, env("GITHUB_REF"), await defaultBranch());
     core2.info(`The post step ${decision.allowed ? "may save" : "will not save"} the package cache: ${decision.reason}.`);
     core2.saveState(State.manifestPath, manifestPath);

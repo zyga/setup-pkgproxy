@@ -199,6 +199,17 @@ jobs:
             *) echo "::error::the cache lost its extended attributes: user.setup-pkgproxy.ci is ${got:-missing}, expected $WANT..." >&2; exit 1 ;;
           esac
 
+      # The lxd jobs' containers ran apt update through pkgproxy, and their
+      # post steps deleted the indices before saving.
+      - name: Check that no apt index was saved
+        run: |
+          sudo pkgproxyctl cache list -cache-dir /var/cache/pkgproxy >"$RUNNER_TEMP/cache.list"
+          grep -c immutable "$RUNNER_TEMP/cache.list"
+          if grep -E '^apt/objects/.*/dists/' "$RUNNER_TEMP/cache.list"; then
+            echo "::error::the saved cache holds apt indices" >&2
+            exit 1
+          fi
+
       - name: Check whether this run may save
         env:
           POLICY: ${{ matrix.policy }}

@@ -3,20 +3,21 @@
 
 // pkgproxy as a systemd service on the runner.
 
-import { rm, stat } from "node:fs/promises";
+import { rename, rm, stat } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { exec } from "#vendor";
 
 // Embedded by esbuild (--loader:.service=text), so the bundle needs no
 // file next to it at runtime.
 import unitTemplate from "../pkgproxy.service";
+import { parseList, type Entry } from "./manifest.ts";
 
 export const UNIT = "pkgproxy.service";
 export const CACHE_DIR = "/var/cache/pkgproxy";
 /**
  * What actions/cache restores and saves: an archive of CACHE_DIR, extended
- * attributes included, which the unit's ExecStopPost= writes when pkgproxy
- * stops. pkgproxy 0.12 keeps each cached file's metadata in an extended
+ * attributes included, which the post step writes once pkgproxy has stopped.
+ * pkgproxy 0.12 keeps each cached file's metadata in an extended
  * attribute, and actions/cache's own tar drops them: a file that lost its
  * attribute is downloaded again, so the cache would never help.
  */
@@ -112,7 +113,7 @@ export async function releaseDirs(): Promise<void> {
 /**
  * Unpacks a restored archive into CACHE_DIR, extended attributes included,
  * then removes it: a snap build's cache is several hundred MB, and the
- * unit writes a new archive when pkgproxy stops.
+ * post step writes a new archive if it saves.
  */
 export async function extractArchive(): Promise<void> {
   await exec.exec("tar", [...TAR_XATTRS, "-xf", ARCHIVE, "-C", CACHE_DIR]);
@@ -120,17 +121,29 @@ export async function extractArchive(): Promise<void> {
 }
 
 /**
- * Stops pkgproxy, which flushes its statistics and, through the unit's
- * ExecStopPost=, archives the cache, then hands both to the runner user.
- * Returns whether the archive is there to save.
+ * Stops pkgproxy, which flushes its statistics, then hands its cache to the
+ * runner user.
  */
-export async function stopAndReleaseCache(): Promise<boolean> {
+export async function stopAndReleaseCache(): Promise<void> {
   await sudo(["systemctl", "stop", UNIT], { ignoreReturnCode: true });
   await releaseDirs();
-  try {
-    return (await stat(ARCHIVE)).isFile();
-  } catch {
-    await dumpStatus();
-    return false;
-  }
+}
+
+/** The cache's objects. Needs pkgproxy 0.12.4 or later. */
+export async function listCache(): Promise<Entry[]> {
+  const out = await exec.getExecOutput("pkgproxyctl", ["cache", "list", "-cache-dir", CACHE_DIR], {
+    env: { ...process.env, OUTPUT_FORMAT: "json" } as Record<string, string>,
+    silent: true,
+  });
+  return parseList(out.stdout);
+}
+
+/**
+ * Archives CACHE_DIR, extended attributes included. Written under a
+ * temporary name and renamed, so a step cut short leaves no half-written
+ * archive.
+ */
+export async function createArchive(): Promise<void> {
+  await exec.exec("tar", [...TAR_XATTRS, "-cf", `${ARCHIVE}.tmp`, "-C", CACHE_DIR, "."]);
+  await rename(`${ARCHIVE}.tmp`, ARCHIVE);
 }

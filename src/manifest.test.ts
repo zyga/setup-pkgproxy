@@ -3,11 +3,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { changed, diff, snapshot } from "./manifest.ts";
+import { changed, diff, manifest, parseList, prune } from "./manifest.ts";
 
 async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "manifest-test-"));
@@ -18,21 +18,29 @@ async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
   }
 }
 
-test("snapshot lists files recursively with sizes, ignoring stats.json", () =>
-  withDir(async (dir) => {
-    await mkdir(join(dir, "apt", "pool"), { recursive: true });
-    await writeFile(join(dir, "apt", "pool", "a.deb"), "12345");
-    await writeFile(join(dir, "lxd-index.json"), "{}");
-    await writeFile(join(dir, "stats.json"), "{\"hits\":1}");
-    assert.deepEqual(await snapshot(dir), {
-      [join("apt", "pool", "a.deb")]: 5,
-      "lxd-index.json": 2,
-    });
-  }));
+const LIST = [
+  `{"path":"apt/objects/h/pool/a.deb","size":5,"immutable":true}`,
+  `{"path":"apt/objects/h/dists/s/InRelease","size":7,"immutable":false}`,
+  "",
+].join("\n");
 
-test("snapshot of a missing dir is empty", async () => {
-  assert.deepEqual(await snapshot(join(tmpdir(), "does-not-exist-setup-pkgproxy")), {});
+test("the manifest holds the immutable objects only", () => {
+  assert.deepEqual(manifest(parseList(LIST)), { "apt/objects/h/pool/a.deb": 5 });
+  assert.deepEqual(manifest(parseList("")), {});
 });
+
+test("prune deletes the mutable objects and their sidecars", () =>
+  withDir(async (dir) => {
+    const files = ["pool/a.deb", "pool/a.deb.meta.json", "dists/s/InRelease", "dists/s/InRelease.meta.json"];
+    await mkdir(join(dir, "apt/objects/h/pool"), { recursive: true });
+    await mkdir(join(dir, "apt/objects/h/dists/s"), { recursive: true });
+    for (const f of files) {
+      await writeFile(join(dir, "apt/objects/h", f), "x");
+    }
+    assert.equal(await prune(dir, parseList(LIST)), 1);
+    const left = await readdir(join(dir, "apt/objects/h"), { recursive: true });
+    assert.deepEqual(left.filter((f) => /\.(deb|json)$|InRelease/.test(f)).sort(), ["pool/a.deb", "pool/a.deb.meta.json"]);
+  }));
 
 test("diff counts added, removed and resized files", () => {
   const d = diff({ a: 1, b: 2, c: 3 }, { a: 1, b: 20, d: 4 });

@@ -10,10 +10,10 @@ import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { cache, core, exec } from "#vendor";
 
-import { ARCHIVE_DIR, CACHE_DIR, configureHost, extractArchive, releaseDirs, start, sudo } from "./daemon.ts";
+import { ARCHIVE_DIR, CACHE_DIR, configureHost, extractArchive, listCache, releaseDirs, start, sudo } from "./daemon.ts";
 import { ensureGo } from "./go.ts";
 import { binaryCacheKey, packageCacheKeys } from "./keys.ts";
-import { snapshot } from "./manifest.ts";
+import { manifest } from "./manifest.ts";
 import { parsePolicy, saveDecision } from "./policy.ts";
 import { State } from "./state.ts";
 
@@ -119,10 +119,17 @@ async function run(): Promise<void> {
       core.info(`No package cache under ${keys.restorePrefix} yet`);
     }
 
-    const manifest = await snapshot(CACHE_DIR);
+    let before;
+    try {
+      before = manifest(await listCache());
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      core.warning(`The package cache will not be saved: pkgproxy ${version} cannot list it (0.12.4 or later can): ${why}`);
+      return { key, allowed: false };
+    }
     const manifestPath = join(env("RUNNER_TEMP"), `setup-pkgproxy-manifest-${keys.save}.json`);
-    await writeFile(manifestPath, JSON.stringify(manifest));
-    core.info(`${Object.keys(manifest).length} files in the package cache`);
+    await writeFile(manifestPath, JSON.stringify(before));
+    core.info(`${Object.keys(before).length} immutable files in the package cache`);
 
     const decision = saveDecision(policy, env("GITHUB_REF"), await defaultBranch());
     core.info(`The post step ${decision.allowed ? "may save" : "will not save"} the package cache: ${decision.reason}.`);

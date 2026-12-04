@@ -14,7 +14,7 @@ inputs:
       callers normally omit this entirely; bumping the pin is a one-file
       change here (this default), not an edit in every caller.
     required: false
-    default: v0.12.1
+    default: v0.12.4-0.20261204155016-c327432a7c3a
   go-version:
     description: >-
       Go toolchain used to build pkgproxy when the binary cache misses: taken
@@ -39,7 +39,8 @@ inputs:
       /var/cache/pkgproxy that keeps extended attributes. The main step
       restores the newest cache under <prefix>-<arch>-, and the post step, at
       the end of the job, saves the cache under a key unique to the job, when
-      save-package-cache allows it and the job added to the cache. v1.2 and
+      save-package-cache allows it and the job downloaded something new. Only the
+      immutable objects are kept: indices and the like are deleted first. v1.2 and
       later save the same archive under the same default prefix, so their
       cache warms the first v2 run.
     required: false
@@ -53,7 +54,7 @@ inputs:
       later runs, while taking as much of the repository's cache storage as
       the default branch's, which every run restores. With default-branch,
       the default branch keeps the one shared cache and other runs only read
-      it. Whatever the setting, a job that added nothing to the cache saves
+      it. Whatever the setting, a job that downloaded nothing new saves
       nothing.
     required: false
     default: default-branch
@@ -75,8 +76,9 @@ outputs:
     description: The key the package cache was restored from, or empty on a cold start.
   package-cache-key:
     description: >-
-      The key the post step saves the package cache under, if the job adds to
-      it; empty when save-package-cache does not let this run save.
+      The key the post step saves the package cache under, if the job
+      downloads something new; empty when save-package-cache does not let
+      this run save.
 branding:
   icon: package
   color: purple

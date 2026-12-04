@@ -18,8 +18,9 @@ Actions runner, and saves its cache at the end of the job.
    and `/var/cache/pkgproxy` and own them appropriately.
 5. Optionally points the host's `apt` and `snapd` at the proxy
    (`pkgproxyctl setup apt` / `setup snap`).
-6. At the end of the job, passed or failed, stops pkgproxy and saves the
-   package cache, if the job added to it, under a key unique to the job.
+6. At the end of the job, passed or failed, stops pkgproxy, deletes what
+   can change upstream from the cache, and saves it, if the job added to
+   what is left, under a key unique to the job.
    The job summary shows what was restored and saved, and `pkgproxyctl
    stats`.
 
@@ -80,7 +81,7 @@ run starts cold: add a `push` trigger for the default branch, as above.
 | `always`             | every ref               | long-lived branches whose runs should warm each other, such as a `releases/v1` branch    |
 | `never`              | nothing                 | jobs that should only read the cache, such as a matrix's extra jobs on the same CPU arch |
 
-Whatever the setting, a job that added nothing to the cache saves nothing, and
+Whatever the setting, a job that downloaded nothing new saves nothing, and
 the job summary says what was restored, whether the cache was saved, and why.
 
 A matrix with several jobs on the same CPU arch (say `ubuntu-22.04` and
@@ -98,23 +99,27 @@ and the oldest beyond the repository's size limit).
 
 The key holds the CPU arch and nothing else, on purpose: runners of every
 Ubuntu release share one cache, and so do changes to `snapcraft.yaml` or a
-lockfile. pkgproxy revalidates what can change upstream, so an older cache
-is still a warm one.
+lockfile.
 
-A job that adds nothing, because everything it needed was already cached,
-saves nothing. The check compares the paths and sizes of the cache's files
-right after restore and at the end of the job, ignoring pkgproxy's
-`stats.json`. A change to a file's extended attributes alone, as when
-pkgproxy only revalidates a file, is not noticed: it is not worth uploading
-the whole cache for. A failed or cancelled job's cache is saved too: what
-pkgproxy cached is valid, only less complete.
+Only what never changes is kept: packages, snaps, images, module zips and
+files fetched by checksum, which is where the downloads are large. Before
+saving, the action deletes the rest (apt's indices, snap details, version
+lists, image tags), as `pkgproxyctl cache list` tells them apart, and
+pkgproxy downloads them again in the next job.
+
+A job that adds nothing, because everything large it needed was already
+cached, saves nothing: the check compares the paths and sizes of the
+immutable files right after restore and at the end of the job. A failed or
+cancelled job's cache is saved too: what pkgproxy cached is valid, only
+less complete. This needs pkgproxy 0.12.4 or later: with an older
+`version`, the cache is restored but not saved.
 
 What is saved is an archive of `/var/cache/pkgproxy`, not the directory
 itself. pkgproxy 0.12 keeps what it knows of each cached file in an
 extended attribute of the file (`user.pkgproxy.meta`), and the `tar` that
 `actions/cache` runs drops extended attributes; a file that lost its
-attribute is downloaded again, so the cache would never help. When pkgproxy
-stops, its systemd unit writes `/var/cache/pkgproxy-archive/cache.tar` with
+attribute is downloaded again, so the cache would never help. When it saves,
+the post step writes `/var/cache/pkgproxy-archive/cache.tar` with
 `tar --xattrs`, which `actions/cache` then saves, and the main step unpacks
 a restored archive the same way.
 
@@ -311,7 +316,7 @@ run in either order, as long as both finish before `snapcraft pack` runs.
 
 | Input                | Default             | Description                                                               |
 | -------------------- | ------------------- | ------------------------------------------------------------------------- |
-| `version`            | `v0.12.1`           | pkgproxy version to build (Go module version string, pinned not `@main`). |
+| `version`            | `v0.12.4-0.20261204155016-c327432a7c3a` | pkgproxy version to build (Go module version string, pinned not `@main`). |
 | `go-version`         | `1.27.1`            | Go toolchain used to build pkgproxy on a binary-cache miss.               |
 | `addr`               | `:3142`             | Address pkgproxy listens on.                                              |
 | `binary-cache-key`   | `pkgproxy-bin`      | `actions/cache` key prefix for the built binary.                          |

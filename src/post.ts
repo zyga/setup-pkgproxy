@@ -2,16 +2,16 @@
 // SPDX-FileCopyrightText: Zygmunt Krynicki
 
 // The action's post step, run at the end of the job whether it passed or
-// failed: stop pkgproxy and save the package cache, if save-package-cache
-// lets this run save (by default, only on the default branch: policy.ts)
-// and the job added to the cache. A failed job's cache is a valid, smaller
+// failed: stop pkgproxy, delete the cache's mutable objects, and save the
+// package cache, if save-package-cache lets this run save (by default, only
+// on the default branch: policy.ts) and the job added immutable objects. A failed job's cache is a valid, smaller
 // cache, so it is saved too.
 
 import { readFile } from "node:fs/promises";
 import { cache, core } from "#vendor";
 
-import { ARCHIVE_DIR, CACHE_DIR, stats, stopAndReleaseCache } from "./daemon.ts";
-import { changed, diff, snapshot, type Manifest } from "./manifest.ts";
+import { ARCHIVE_DIR, CACHE_DIR, createArchive, listCache, stats, stopAndReleaseCache } from "./daemon.ts";
+import { changed, diff, manifest, prune, type Manifest } from "./manifest.ts";
 import { State } from "./state.ts";
 
 function mib(bytes: number): string {
@@ -28,13 +28,16 @@ async function run(): Promise<void> {
 
   // Before stopping pkgproxy, which takes its stats socket down.
   const statsText = await stats();
-  const archived = await stopAndReleaseCache();
+  await stopAndReleaseCache();
 
   const before = JSON.parse(await readFile(core.getState(State.manifestPath), "utf8")) as Manifest;
-  const d = diff(before, await snapshot(CACHE_DIR));
+  const entries = await listCache();
+  const d = diff(before, manifest(entries));
+  const pruned = await prune(CACHE_DIR, entries);
   core.info(
-    `Package cache: ${d.files} files, ${mib(d.bytes)}; ` +
-      `${d.added} added, ${d.removed} removed, ${d.resized} changed size since restore.`,
+    `Package cache: ${d.files} immutable files, ${mib(d.bytes)}; ` +
+      `${d.added} added, ${d.removed} removed, ${d.resized} changed size since restore. ` +
+      `Deleted ${pruned} mutable files.`,
   );
 
   let outcome: string;
@@ -42,11 +45,9 @@ async function run(): Promise<void> {
     outcome = `not saved: ${core.getState(State.saveReason)}`;
   } else if (!changed(d)) {
     outcome = "not saved: unchanged since restore";
-  } else if (!archived) {
-    outcome = "not saved: pkgproxy's unit did not archive the cache when it stopped (see its status above)";
-    core.warning(`Package cache ${outcome}`);
   } else {
     try {
+      await createArchive();
       const id = await cache.saveCache([ARCHIVE_DIR], saveKey);
       outcome = id === -1 ? "not saved: actions/cache could not save it (see above)" : `saved as ${saveKey}`;
     } catch (err) {
@@ -62,7 +63,8 @@ async function run(): Promise<void> {
       { data: "", header: true },
     ],
     ["Restored from", restoredKey || "nothing (cold start)"],
-    ["Files", `${d.files} (${mib(d.bytes)})`],
+    ["Immutable files", `${d.files} (${mib(d.bytes)})`],
+    ["Mutable files deleted", `${pruned}`],
     ["Since restore", `${d.added} added, ${d.removed} removed, ${d.resized} changed size`],
     ["Saved", outcome],
   ]);
